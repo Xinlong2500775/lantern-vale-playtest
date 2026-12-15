@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lantern Vale</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #10131c; color: #ece4cf; font-family: "Segoe UI", system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
+  #hud { width: 800px; display: flex; justify-content: space-between; align-items: center; font-size: 15px; }
+  #hud .label { background: #f2c66d; color: #1b1b1b; font-weight: 700; font-size: 12px; padding: 2px 8px; border-radius: 10px; margin-right: 8px; }
+  #hud .right span { margin-left: 16px; }
+  canvas { border: 2px solid #2b3240; border-radius: 6px; }
+  #help { width: 800px; font-size: 12px; color: #8a93a6; text-align: center; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div><span class="label">OBJECTIVE</span><span id="objective">Press Enter to begin</span></div>
+  <div class="right"><span id="fireflies">✨ Fireflies 0/6</span><span id="timer">⏱ 00:00</span></div>
+</div>
+<canvas id="game" width="800" height="608"></canvas>
+<div id="help">Move: WASD / Arrow keys &nbsp;·&nbsp; Talk / Inspect: E, Space or click &nbsp;·&nbsp; Restart: R</div>
+
+<script>
+// =====================================================================
+// LANTERN VALE: a small top-down RPG used as the demo game for the
+// remote playtesting platform.
+// Research question: "Can first-time players find the north gate switch?"
+// =====================================================================
+
+// ---------- 1. MAP ----------
+// W cliff  T tree  ~ river  = bridge  , path  . grass  f flowers  p crops
+// B bush  H house  F lantern post  N signpost  G north gate
+// L rusty lever (decoy)  S hidden switch  P player start
+const MAP = [
+  "WWWWWWWWWWWWGWWWWWWWWWWWW",
+  "WTTTTT...F..,..L.F..TTTTW",
+  "WTS..T......,.......f.TTW",
+  "WT...BB.....,...........W",
+  "WTT.TTT..f..,....HHHH...W",
+  "WTT..T......,....HHHH...W",
+  "WTTT........,,,,,,,,,...W",
+  "WTTTT...f...,.......f...W",
+  "W~~~~~~~~~~~=~~~~~~~~~~~W",
+  "W...........,...........W",
+  "W.f.....N...,.......TT..W",
+  "W..ppppp....,.......TTT.W",
+  "W..ppppp....,......f....W",
+  "W...........,...........W",
+  "WTT.....f...,....f....TTW",
+  "WTTT........,.........TTW",
+  "WTTTT.......P........TTTW",
+  "WTTTTT..............TTTTW",
+  "WWWWWWWWWWWWWWWWWWWWWWWWW",
+];
+const TILE = 32, COLS = 25, ROWS = 19;
+const SOLID = new Set(["W", "T", "~", "B", "H", "G", "L", "S", "F", "N"]);
+const REACH = TILE * 1.6;          // how close you must be to talk/inspect
+const SWITCH_SPOT_RANGE = TILE * 2.6; // the switch only appears when you're this close
+
+// ---------- 2. CHARACTERS ----------
+const NPCS = [
+  { id: "bram", name: "Bram the Gatekeeper", r: 2, c: 10, body: "#3f5f8f", skin: "#e9c9a0", hair: "#dcdcdc" },
+  { id: "mira", name: "Mira", r: 5, c: 22, body: "#4f8a4f", skin: "#f0cfa8", hair: "#7a3f1f" },
+  { id: "pip",  name: "Pip", r: 14, c: 14, body: "#d9a43a", skin: "#f0cfa8", hair: "#3a2a1a", small: true },
+];
+const FIREFLY_SPOTS = [[9, 3], [13, 20], [2, 20], [7, 9], [15, 6], [11, 23]];
+
+// ---------- 3. EVENT LOG (what the researcher sees) ----------
+// Every meaningful moment is logged with a timestamp (ms since start).
+// The desktop app or backend can read window.lanternValeEvents or listen
+// for the "lantern-vale-event" DOM event.
+window.lanternValeEvents = [];
+const EVENT_ENDPOINT = null; // e.g. "http://localhost:4000/api/game-events" later
+let startTime = performance.now();
+function logEvent(type, data = {}) {
+  const evt = { t: Math.round(performance.now() - startTime), type, ...data };
+  window.lanternValeEvents.push(evt);
+  window.dispatchEvent(new CustomEvent("lantern-vale-event", { detail: evt }));
+  console.log("[LanternVale]", JSON.stringify(evt));
+  if (EVENT_ENDPOINT) fetch(EVENT_ENDPOINT, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(evt) }).catch(() => {});
+}
+
+// ---------- 4. GAME STATE ----------
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const objectiveEl = document.getElementById("objective");
+const firefliesEl = document.getElementById("fireflies");
+const timerEl = document.getElementById("timer");
+
+let screen = "title";   // "title" | "playing" | "won"
+let grid, player, flags, dialogue, fireflies, currentArea, stats, floatText, keys = {}, endTime = 0;
+
+function reset() {
+  grid = MAP.map(row => row.split(""));
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (grid[r][c] === "P") {
+      player = { x: c * TILE + 16, y: r * TILE + 16, size: 10, facing: { x: 0, y: -1 }, walk: 0, moving: false };
+      grid[r][c] = ",";
+    }
+  }
+  flags = { metPip: false, metBram: false, metMira: false, switchSeen: false, switchPulled: false };
+  fireflies = FIREFLY_SPOTS.map(([r, c], i) => ({ x: c * TILE + 16, y: r * TILE + 16, phase: i * 1.7, caught: false }));
+  stats = { talks: 0, inspections: 0, decoyTries: 0, fireflies: 0 };
+  dialogue = null; floatText = null; currentArea = null; keys = {};
+  startTime = performance.now();
+  window.lanternValeEvents = [];
+}
+
+function startGame() {
+  reset();
+  screen = "playing";
+  initAudio();
+  logEvent("session_start");
+  say("", ["You arrive in Lantern Vale at dusk. The north gate is the only way out, and it's locked.",
+           "Find a way to open the gate. Walk up to people and press E to talk."]);
+}
+
+function objectiveText() {
+  if (screen === "won") return "Complete! Press R to play again";
+  if (flags.switchPulled) return "The gate is open! Walk through the north gate";
+  if (flags.metMira) return "Search the western woods for the hidden switch";
+  if (flags.metBram) return "Find Mira at the cottage in the east";
+  return "Cross the bridge and talk to the gatekeeper in the north";
+}
+
+// ---------- 5. INPUT ----------
+window.addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) e.preventDefault();
+  if (screen === "title") { if (k === "enter" || k === " " || k === "e") startGame(); return; }
+  if (k === "r") { logEvent("restart"); startGame(); return; }
+  if (screen !== "playing") return;
+  if (k === "e" || k === " " || k === "enter") {
+    if (dialogue) advanceDialogue();
+    else { const t = nearestInteractable(); if (t) interact(t, "keyboard"); }
+    return;
+  }
+  keys[k] = true;
+});
+window.addEventListener("keyup", e => { keys[e.key.toLowerCase()] = false; });
+
+canvas.addEventListener("mousedown", e => {
+  if (screen === "title") { startGame(); return; }
+  if (screen !== "playing") return;
+  if (dialogue) { advanceDialogue(); return; }
+  const rect = canvas.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const my = (e.clientY - rect.top) * (canvas.height / rect.height);
+  const r = Math.floor(my / TILE), c = Math.floor(mx / TILE);
+  const target = interactables().find(t => t.r === r && t.c === c);
+  if (!target) return;
+  if (dist(target) > REACH) {
+    floatText = { text: "Too far away. Walk closer.", x: mx, y: my, until: performance.now() + 1200 };
+    logEvent("click_too_far", { target: target.id });
+    return;
+  }
+  interact(target, "mouse");
+});
+
+// ---------- 6. INTERACTION ----------
+// Everything you can talk to or inspect.
+function interactables() {
+  const list = NPCS.map(n => ({ id: n.id, kind: "npc", r: n.r, c: n.c, label: "Talk" }));
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const t = grid[r][c];
+    if (t === "L") list.push({ id: "rusty_lever", kind: "lever", r, c, label: "Inspect" });
+    if (t === "N") list.push({ id: "signpost", kind: "sign", r, c, label: "Read" });
+    if (t === "G" || t === "g") list.push({ id: "north_gate", kind: "gate", r, c, label: "Inspect" });
+    if (t === "S" && flags.switchSeen) list.push({ id: "hidden_switch", kind: "switch", r, c, label: "Pull" });
+  }
+  return list;
+}
+function dist(t) { return Math.hypot(player.x - (t.c * TILE + 16), player.y - (t.r * TILE + 16)); }
+function nearestInteractable() {
+  let best = null;
+  for (const t of interactables()) { const d = dist(t); if (d <= REACH && (!best || d < best.d)) best = { ...t, d }; }
+  return best;
+}
+
+function interact(t, via) {
+  if (t.kind === "npc") { stats.talks++; logEvent("talk", { npc: t.id, via }); }
+  else { stats.inspections++; logEvent("inspect", { target: t.id, via }); }
+  beep(520, 0.06);
+
+  if (t.id === "pip") {
+    flags.metPip = true;
+    say("Pip", ["Hi! Are you stuck here too? The north gate closes every night at dusk.",
+                "Old Bram guards the gate. Cross the bridge and follow the path north!"]);
+  } else if (t.id === "bram") {
+    if (flags.switchPulled) return say("Bram the Gatekeeper", ["You found the switch! Off you go, the gate is open."]);
+    say("Bram the Gatekeeper", [
+      "Evening, traveller. I'm Bram, keeper of the north gate.",
+      "The gate is locked for the night, and my apprentice hid the switch somewhere in the valley.",
+      "That rusty lever beside the gate? Broken for years. Don't waste your time on it.",
+      "Mira lives in the cottage to the east. She might know where he hid it.",
+    ], () => { flags.metBram = true; });
+  } else if (t.id === "mira") {
+    if (flags.switchPulled) return say("Mira", ["The gate is open! Safe travels."]);
+    say("Mira", [
+      "Oh, a visitor! Bram's apprentice hid the switch? Of course he did.",
+      "He always ran off to play in the western woods, past the bushes.",
+      "Look deep among the trees. You'll only spot the switch up close.",
+    ], () => { flags.metMira = true; });
+  } else if (t.kind === "sign") {
+    say("Signpost", ["↑ North: The Gate     → East: Mira's Cottage     ← West: The Old Woods"]);
+  } else if (t.kind === "lever") {
+    stats.decoyTries++;
+    logEvent("decoy_lever", { attempt: stats.decoyTries });
+    say("", ["A rusty old lever. You pull with all your strength... it won't budge.",
+             "This can't be the switch that opens the gate."]);
+  } else if (t.kind === "gate") {
+    if (flags.switchPulled) say("", ["The gate is open. Walk through it to leave the valley!"]);
+    else say("", ["The north gate. It's locked tight.", "There must be a switch somewhere in the valley."]);
+  } else if (t.kind === "switch") {
+    if (flags.switchPulled) return say("", ["The switch is already pulled."]);
+    say("", ["Hidden among the tree roots... a switch!",
+             "You pull it. CLUNK! Far to the north, you hear the gate creak open."], () => {
+      flags.switchPulled = true;
+      grid[0][MAP[0].indexOf("G")] = "g";
+      logEvent("switch_found");
+      logEvent("gate_opened");
+      beep(392, 0.12); setTimeout(() => beep(523, 0.12), 120); setTimeout(() => beep(659, 0.2), 240);
+    });
+  }
+}
+
+// ---------- 7. DIALOGUE ----------
+function say(name, lines, onEnd) { dialogue = { name, lines, i: 0, shown: 0, onEnd }; }
+function advanceDialogue() {
+  const line = dialogue.lines[dialogue.i];
+  if (dialogue.shown < line.length) { dialogue.shown = line.length; return; } // finish typing first
+  dialogue.i++; dialogue.shown = 0;
+  if (dialogue.i >= dialogue.lines.length) { const done = dialogue.onEnd; dialogue = null; if (done) done(); }
+  else beep(440, 0.03);
+}
+
+// ---------- 8. MOVEMENT & COLLISION ----------
+function solidAt(px, py) {
+  const c = Math.floor(px / TILE), r = Math.floor(py / TILE);
+  if (r < 0) return !(grid[0][c] === "g");
+  if (r >= ROWS || c < 0 || c >= COLS) return true;
+  if (SOLID.has(grid[r][c])) return true;
+  return NPCS.some(n => n.r === r && n.c === c);
+}
+function blocked(x, y) {
+  const s = player.size;
+  return solidAt(x - s, y - s) || solidAt(x + s, y - s) || solidAt(x - s, y + s) || solidAt(x + s, y + s);
+}
+function areaAt(r, c) {
+  if (r === 8) return "bridge";
+  if (r > 8) return "south_meadow";
+  if (c <= 7) return "west_woods";
+  if (c >= 16) return "east_village";
+  if (r <= 3) return "gate_courtyard";
+  return "central_path";
+}
+
+function update(dt) {
+  if (screen !== "playing") return;
+  if (dialogue) { dialogue.shown = Math.min(dialogue.lines[dialogue.i].length, dialogue.shown + dt * 0.05); return; }
+
+  let dx = 0, dy = 0;
+  if (keys["w"] || keys["arrowup"]) dy -= 1;
+  if (keys["s"] || keys["arrowdown"]) dy += 1;
+  if (keys["a"] || keys["arrowleft"]) dx -= 1;
+  if (keys["d"] || keys["arrowright"]) dx += 1;
+  player.moving = !!(dx || dy);
+  if (player.moving) {
+    const len = Math.hypot(dx, dy), speed = 0.15 * dt;
+    const nx = player.x + (dx / len) * speed, ny = player.y + (dy / len) * speed;
+    if (!blocked(nx, player.y)) player.x = nx;
+    if (!blocked(player.x, ny)) player.y = ny;
+    player.facing = { x: dx / len, y: dy / len };
+    player.walk += dt * 0.012;
+  }
+
+  // Which named area is the player in? (useful for "where did they search?")
+  const area = areaAt(Math.max(0, Math.floor(player.y / TILE)), Math.floor(player.x / TILE));
+  if (area !== currentArea) { currentArea = area; logEvent("enter_area", { area }); }
+
+  // The hidden switch only becomes visible when you get close
+  if (!flags.switchSeen) {
+    const sr = MAP.findIndex(row => row.includes("S")), sc = MAP[sr].indexOf("S");
+    if (Math.hypot(player.x - (sc * TILE + 16), player.y - (sr * TILE + 16)) < SWITCH_SPOT_RANGE) {
+      flags.switchSeen = true;
+      logEvent("switch_spotted");
+      floatText = { text: "Something glints among the roots...", x: sc * TILE + 16, y: sr * TILE + 58, until: performance.now() + 2000 };
+    }
+  }
+
+  // Catch fireflies (optional bonus)
+  for (const f of fireflies) {
+    if (!f.caught && Math.hypot(player.x - f.x, player.y - f.y) < 20) {
+      f.caught = true; stats.fireflies++;
+      logEvent("firefly_caught", { total: stats.fireflies });
+      beep(880, 0.08, "sine");
+    }
+  }
+
+  // Win: walk through the open gate
+  if (flags.switchPulled && player.y < 14) {
+    screen = "won"; endTime = performance.now();
+    logEvent("completed", { seconds: Math.round((endTime - startTime) / 1000), ...stats });
+    [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => beep(f, 0.18, "triangle"), i * 140));
+  }
+}
+
+// ---------- 9. SOUND (tiny beeps, no files needed) ----------
+let audio = null;
+function initAudio() { try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audio = null; } }
+function beep(freq, dur, type = "square", vol = 0.035) {
+  if (!audio) return;
+  try {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = type; o.frequency.value = freq; g.gain.value = vol;
+    g.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + dur);
+    o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + dur);
+  } catch (e) {}
+}
+
+// ---------- 10. DRAWING ----------
+const now = () => performance.now();
+function rrect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+const noise = (r, c) => ((r * 73 + c * 151) % 17) / 17;
+
+function drawGround(r, c) {
+  const t = grid[r][c], x = c * TILE, y = r * TILE;
+  ctx.fillStyle = noise(r, c) > 0.5 ? "#4f7a3a" : "#557f3e";
+  ctx.fillRect(x, y, TILE, TILE);
+  if (t === "," ) { ctx.fillStyle = "#b99a68"; ctx.fillRect(x, y, TILE, TILE); ctx.fillStyle = "#a88a5a"; ctx.fillRect(x + 6 + noise(r, c) * 14, y + 10, 3, 3); ctx.fillRect(x + 20, y + 22 - noise(c, r) * 8, 3, 3); }
+  if (t === "f") { ["#f28ab2", "#f6e06b", "#ffffff"].forEach((col, i) => { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x + 8 + i * 8, y + 10 + ((i * 7) % 13), 2.5, 0, 7); ctx.fill(); }); }
+  if (t === "p") { ctx.fillStyle = "#6b4a2f"; ctx.fillRect(x, y, TILE, TILE); ctx.fillStyle = "#7fb04a"; for (let i = 0; i < 3; i++) for (let j = 0; j < 2; j++) { ctx.beginPath(); ctx.arc(x + 6 + i * 10, y + 9 + j * 14, 3.5, 0, 7); ctx.fill(); } }
+  if (t === "~") {
+    ctx.fillStyle = "#2d6a8f"; ctx.fillRect(x, y, TILE, TILE);
+    ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.beginPath();
+    const off = Math.sin(now() / 400 + c) * 4;
+    ctx.moveTo(x + 4 + off, y + 12); ctx.lineTo(x + 14 + off, y + 12); ctx.moveTo(x + 16 - off, y + 22); ctx.lineTo(x + 26 - off, y + 22); ctx.stroke();
+  }
+  if (t === "=") { ctx.fillStyle = "#2d6a8f"; ctx.fillRect(x, y, TILE, TILE); ctx.fillStyle = "#8b6239"; ctx.fillRect(x + 2, y, TILE - 4, TILE); ctx.fillStyle = "#6e4b2a"; for (let i = 4; i < TILE; i += 7) ctx.fillRect(x + 2, y + i, TILE - 4, 2); }
+}
+
+function drawObject(r, c) {
+  const t = grid[r][c], x = c * TILE, y = r * TILE;
+  if (t === "W") {
+    ctx.fillStyle = "#4a4e5a"; ctx.fillRect(x, y, TILE, TILE);
+    ctx.fillStyle = "#5c6170"; ctx.fillRect(x + 3, y + 3, 12, 10); ctx.fillRect(x + 17, y + 16, 12, 12); ctx.fillRect(x + 3, y + 18, 10, 10);
+  } else if (t === "T" || (t === "S" && !flags.switchSeen)) {
+    ctx.fillStyle = "#5a3d22"; ctx.fillRect(x + 13, y + 18, 6, 12);
+    ctx.fillStyle = "#1f4a28"; ctx.beginPath(); ctx.arc(x + 16, y + 14, 14, 0, 7); ctx.fill();
+    ctx.fillStyle = "#2a5e32"; ctx.beginPath(); ctx.arc(x + 12, y + 10, 7, 0, 7); ctx.fill();
+  } else if (t === "B") {
+    ctx.fillStyle = "#2f6b33"; ctx.beginPath(); ctx.arc(x + 10, y + 19, 10, 0, 7); ctx.arc(x + 22, y + 19, 10, 0, 7); ctx.arc(x + 16, y + 11, 10, 0, 7); ctx.fill();
+  } else if (t === "F") {
+    ctx.fillStyle = "#2b2b2b"; ctx.fillRect(x + 14, y + 10, 4, 20);
+    ctx.fillStyle = "#ffd27a"; ctx.beginPath(); ctx.arc(x + 16, y + 9, 5, 0, 7); ctx.fill();
+  } else if (t === "N") {
+    ctx.fillStyle = "#6b4a2b"; ctx.fillRect(x + 14, y + 14, 4, 16);
+    ctx.fillStyle = "#b88b55"; ctx.fillRect(x + 4, y + 5, 24, 13); ctx.fillStyle = "#6b4a2b"; ctx.fillRect(x + 8, y + 9, 16, 2); ctx.fillRect(x + 8, y + 13, 12, 2);
+  } else if (t === "L") {
+    ctx.fillStyle = "#555"; ctx.fillRect(x + 8, y + 22, 16, 7);
+    ctx.strokeStyle = "#9c5a32"; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(x + 16, y + 24); ctx.lineTo(x + 9, y + 8); ctx.stroke(); ctx.lineWidth = 1;
+    ctx.fillStyle = "#c0703a"; ctx.fillRect(x + 11, y + 13, 2, 2);
+  } else if (t === "S") {
+    ctx.fillStyle = "#666"; ctx.fillRect(x + 8, y + 22, 16, 7);
+    ctx.strokeStyle = flags.switchPulled ? "#7fdc7f" : "#f2c66d"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(x + 16, y + 24); ctx.lineTo(flags.switchPulled ? x + 25 : x + 7, y + 8); ctx.stroke(); ctx.lineWidth = 1;
+    if (!flags.switchPulled && Math.sin(now() / 200) > 0) { ctx.fillStyle = "#fff6c8"; ctx.fillRect(x + 6, y + 5, 3, 3); }
+  } else if (t === "G" || t === "g") {
+    ctx.fillStyle = "#3a3d46"; ctx.fillRect(x, y, TILE, TILE);
+    if (t === "G") { ctx.fillStyle = "#7a5230"; ctx.fillRect(x + 3, y + 2, TILE - 6, TILE - 2); ctx.fillStyle = "#4b3420"; for (let i = 7; i < TILE - 4; i += 6) ctx.fillRect(x + i, y + 2, 2, TILE - 2); ctx.fillStyle = "#999"; ctx.fillRect(x + 3, y + 10, TILE - 6, 3); ctx.fillRect(x + 3, y + 22, TILE - 6, 3); }
+    else { ctx.fillStyle = "#b99a68"; ctx.fillRect(x + 4, y, TILE - 8, TILE); }
+  }
+}
+
+function drawHouse(c, r, w, h) {
+  const x = c * TILE, y = r * TILE, W = w * TILE, H = h * TILE;
+  ctx.fillStyle = "#c9b48a"; ctx.fillRect(x + 4, y + 22, W - 8, H - 22);
+  ctx.fillStyle = "#9b3d2e"; ctx.beginPath(); ctx.moveTo(x, y + 26); ctx.lineTo(x + W / 2, y - 6); ctx.lineTo(x + W, y + 26); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#5a3a22"; ctx.fillRect(x + W - 40, y + H - 26, 16, 26);
+  ctx.fillStyle = "#ffd98a"; ctx.fillRect(x + 20, y + 34, 18, 14);
+  ctx.strokeStyle = "#5a3a22"; ctx.strokeRect(x + 20, y + 34, 18, 14);
+}
+
+function drawPerson(x, y, p, facing, bob, lantern) {
+  const s = p.small ? 0.8 : 1;
+  ctx.fillStyle = "rgba(0,0,0,0.25)"; ctx.beginPath(); ctx.ellipse(x, y + 12 * s, 9 * s, 4 * s, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = p.body; rrect(x - 8 * s, y - 4 * s + bob, 16 * s, 16 * s, 5 * s); ctx.fill();
+  ctx.fillStyle = p.skin; ctx.beginPath(); ctx.arc(x, y - 9 * s + bob, 7 * s, 0, 7); ctx.fill();
+  ctx.fillStyle = p.hair; ctx.beginPath(); ctx.arc(x, y - 11 * s + bob, 7 * s, Math.PI, 0); ctx.fill();
+  if (facing.y >= 0) { ctx.fillStyle = "#222"; ctx.fillRect(x - 3 * s + facing.x * 2, y - 9 * s + bob, 2, 2); ctx.fillRect(x + 2 * s + facing.x * 2, y - 9 * s + bob, 2, 2); }
+  if (lantern) {
+    const lx = x + (facing.x >= 0 ? 10 : -10), ly = y + 2 + bob;
+    ctx.fillStyle = "#333"; ctx.fillRect(lx - 1, ly - 6, 2, 4);
+    ctx.fillStyle = "#ffd27a"; ctx.beginPath(); ctx.arc(lx, ly, 4, 0, 7); ctx.fill();
+  }
+}
+
+function glow(x, y, radius, color) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, radius);
+  g.addColorStop(0, color); g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, radius, 0, 7); ctx.fill();
+}
+
+function drawLighting() {
+  ctx.fillStyle = "rgba(28, 22, 70, 0.30)"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.globalCompositeOperation = "lighter";
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (grid[r][c] === "F") glow(c * TILE + 16, r * TILE + 9, 70, "rgba(255,190,90,0.30)");
+  glow(17 * TILE + 29, 4 * TILE + 41, 50, "rgba(255,200,110,0.30)");
+  glow(player.x, player.y, 80, "rgba(255,200,110,0.22)");
+  if (flags.switchPulled) glow(12 * TILE + 16, 16, 60, "rgba(255,230,150,0.35)");
+  for (const f of fireflies) if (!f.caught) glow(f.x + Math.sin(now() / 500 + f.phase) * 6, f.y + Math.cos(now() / 700 + f.phase) * 5, 16, "rgba(220,255,120,0.55)");
+  ctx.globalCompositeOperation = "source-over";
+  const v = ctx.createRadialGradient(400, 304, 250, 400, 304, 520);
+  v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,0.35)");
+  ctx.fillStyle = v; ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+function wrap(text, x, y, maxW, lineH) {
+  const words = text.split(" "); let line = "";
+  for (const w of words) {
+    const test = line ? line + " " + w : w;
+    if (ctx.measureText(test).width > maxW && line) { ctx.fillText(line, x, y); line = w; y += lineH; }
+    else line = test;
+  }
+  ctx.fillText(line, x, y);
+}
+
+function drawPrompt() {
+  if (dialogue || screen !== "playing") return;
+  const t = nearestInteractable(); if (!t) return;
+  const x = t.c * TILE + 16, y = t.r * TILE - 8 + Math.sin(now() / 250) * 2;
+  ctx.font = "bold 12px Segoe UI, sans-serif";
+  const label = `E  ${t.label}`, w = ctx.measureText(label).width + 14;
+  ctx.fillStyle = "rgba(15,18,30,0.9)"; rrect(x - w / 2, y - 18, w, 20, 6); ctx.fill();
+  ctx.strokeStyle = "#f2c66d"; ctx.stroke();
+  ctx.fillStyle = "#f2c66d"; ctx.textAlign = "center"; ctx.fillText(label, x, y - 4); ctx.textAlign = "left";
+}
+
+function drawDialogue() {
+  if (!dialogue) return;
+  const x = 20, y = canvas.height - 128, w = canvas.width - 40, h = 108;
+  ctx.fillStyle = "rgba(14,17,28,0.94)"; rrect(x, y, w, h, 10); ctx.fill();
+  ctx.strokeStyle = "#f2c66d"; ctx.lineWidth = 2; ctx.stroke(); ctx.lineWidth = 1;
+  let ty = y + 30;
+  if (dialogue.name) {
+    ctx.font = "bold 15px Segoe UI, sans-serif"; ctx.fillStyle = "#f2c66d"; ctx.fillText(dialogue.name, x + 18, ty); ty += 24;
+  }
+  ctx.font = "16px Segoe UI, sans-serif"; ctx.fillStyle = "#ece4cf";
+  const line = dialogue.lines[dialogue.i];
+  wrap(line.slice(0, Math.floor(dialogue.shown)), x + 18, ty, w - 40, 22);
+  if (dialogue.shown >= line.length && Math.sin(now() / 200) > -0.3) {
+    ctx.font = "12px Segoe UI, sans-serif"; ctx.fillStyle = "#8a93a6";
+    ctx.fillText("E / Space / click ▼", x + w - 128, y + h - 12);
+  }
+}
+
+function drawPanel(title, lines, footer) {
+  ctx.fillStyle = "rgba(8,10,18,0.72)"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const ph = 150 + lines.length * 26; const py = (canvas.height - ph) / 2;
+  ctx.fillStyle = "rgba(20,24,38,0.96)"; rrect(140, py, 520, ph, 14); ctx.fill();
+  ctx.strokeStyle = "#f2c66d"; ctx.lineWidth = 2; ctx.stroke(); ctx.lineWidth = 1;
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#f2c66d"; ctx.font = "bold 34px Segoe UI, sans-serif"; ctx.fillText(title, 400, py + 58);
+  ctx.fillStyle = "#ece4cf"; ctx.font = "16px Segoe UI, sans-serif";
+  lines.forEach((l, i) => ctx.fillText(l, 400, py + 100 + i * 26));
+  if (Math.sin(now() / 300) > -0.4) { ctx.fillStyle = "#f2c66d"; ctx.font = "bold 16px Segoe UI, sans-serif"; ctx.fillText(footer, 400, py + ph - 24); }
+  ctx.textAlign = "left";
+}
+
+function draw() {
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) drawGround(r, c);
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) drawObject(r, c);
+  drawHouse(17, 4, 4, 2);
+
+  // Characters, drawn top to bottom so nearer ones overlap correctly
+  const people = NPCS.map(n => ({ y: n.r * TILE + 16, draw: () => {
+    const toPlayer = { x: Math.sign(player.x - (n.c * TILE + 16)) * 0.5, y: 1 };
+    drawPerson(n.c * TILE + 16, n.r * TILE + 16, n, toPlayer, Math.sin(now() / 600 + n.c) * 0.8, false);
+  } }));
+  people.push({ y: player.y, draw: () => drawPerson(player.x, player.y, { body: "#b8503a", skin: "#f0cfa8", hair: "#2b1d14" }, player.facing, player.moving ? Math.sin(player.walk) * 1.5 : 0, true) });
+  people.sort((a, b) => a.y - b.y).forEach(p => p.draw());
+
+  // Fireflies
+  for (const f of fireflies) if (!f.caught) {
+    ctx.fillStyle = "#eaff8a"; ctx.beginPath();
+    ctx.arc(f.x + Math.sin(now() / 500 + f.phase) * 6, f.y + Math.cos(now() / 700 + f.phase) * 5, 2.5, 0, 7); ctx.fill();
+  }
+
+  drawLighting();
+  drawPrompt();
+  if (floatText && now() < floatText.until) {
+    ctx.font = "bold 13px Segoe UI, sans-serif"; ctx.textAlign = "center";
+    const half = ctx.measureText(floatText.text).width / 2 + 8;
+    const fx = Math.max(half, Math.min(canvas.width - half, floatText.x));
+    ctx.fillStyle = "rgba(0,0,0,0.7)"; ctx.fillText(floatText.text, fx + 1, floatText.y + 1);
+    ctx.fillStyle = "#fff3c4"; ctx.fillText(floatText.text, fx, floatText.y); ctx.textAlign = "left";
+  }
+  drawDialogue();
+
+  if (screen === "title") {
+    drawPanel("Lantern Vale", [
+      "You are a traveller passing through a quiet valley at dusk.",
+      "The north gate is the only way out, and it's locked.",
+      "Talk to the villagers and find a way to open it.",
+      "",
+      "Move: WASD / Arrow keys",
+      "Talk / Inspect: E, Space or click",
+    ], "Press Enter or click to start");
+  } else if (screen === "won") {
+    const secs = Math.round((endTime - startTime) / 1000);
+    drawPanel("You escaped the valley!", [
+      `Time: ${Math.floor(secs / 60)}m ${secs % 60}s`,
+      `People talked to: ${stats.talks}    Things inspected: ${stats.inspections}`,
+      `Tries on the rusty lever: ${stats.decoyTries}`,
+      `Fireflies caught: ${stats.fireflies} / ${FIREFLY_SPOTS.length}`,
+    ], "Press R to play again");
+  }
+
+  // HTML HUD
+  objectiveEl.textContent = screen === "title" ? "Press Enter to begin" : objectiveText();
+  firefliesEl.textContent = `✨ Fireflies ${stats ? stats.fireflies : 0}/${FIREFLY_SPOTS.length}`;
+  const secs = screen === "title" ? 0 : Math.floor(((screen === "won" ? endTime : now()) - startTime) / 1000);
+  timerEl.textContent = `⏱ ${String(Math.floor(secs / 60)).padStart(2, "0")}:${String(secs % 60).padStart(2, "0")}`;
+}
+
+// ---------- 11. MAIN LOOP ----------
+let last = performance.now();
+function loop(t) {
+  const dt = Math.min(50, t - last); last = t;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

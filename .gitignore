@@ -157,5 +157,6 @@ vite.config.ts.timestamp-*
 .nx/migrate-runs
 
 # Project-specific 
-recordings/ # Directory for storing test recordings
+# Directory for storing test recordings
+recordings/ 
 *.db # Local Database files

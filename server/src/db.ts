@@ -41,7 +41,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS sessions (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     playtest_id      INTEGER NOT NULL REFERENCES playtests(id),
-    player_id        INTEGER NOT NULL REFERENCES users(id),
+    player_id        INTEGER REFERENCES users(id),
     recording_status TEXT NOT NULL DEFAULT 'idle'
                      CHECK (recording_status IN ('idle', 'recording', 'stopped')),
     stream_status    TEXT NOT NULL DEFAULT 'offline'
